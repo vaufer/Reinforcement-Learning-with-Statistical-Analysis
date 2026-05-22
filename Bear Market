@@ -1,0 +1,239 @@
+# Instalação das bibliotecas necessárias (rode apenas uma vez se necessário)
+!pip install gymnasium stable-baselines3 yfinance matplotlib seaborn scipy
+
+# Importação das bibliotecas
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from stable_baselines3 import PPO
+import matplotlib.pyplot as plt
+import seaborn as sns
+import scipy.stats as stats
+import random
+import torch
+
+# =====================================================================
+# 0. TRAVA GLOBAL DE ALEATORIEDADE (DETERMINISMO ABSOLUTO)
+# =====================================================================
+seed = 42
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+torch.cuda.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+# =====================================================================
+# 1. Coletar Dados Históricos de 2021 até 2024 para Treinamento
+# =====================================================================
+cryptos = ["BTC-USD", "ETH-USD", "BNB-USD", "XRP-USD", "SOL-USD"]
+start_date = "2021-01-01"
+end_date = "2024-12-31"
+data = yf.download(cryptos, start=start_date, end=end_date)['Close']
+
+# =====================================================================
+# 2. Definir a Classe do Ambiente CryptoPortfolioEnv
+# =====================================================================
+class CryptoPortfolioEnv(gym.Env):
+    def __init__(self, data, initial_balance=1000000, volatility_penalty=0.25, transaction_cost=0.0005, min_allocation=-0.4, max_allocation=0.4, max_asset_weight=0.25):
+        super(CryptoPortfolioEnv, self).__init__()
+
+        self.data = data
+        self.num_assets = data.shape[1]
+        self.initial_balance = initial_balance
+        self.volatility_penalty = volatility_penalty
+        self.transaction_cost = transaction_cost
+
+        # Limites mínimo e máximo de alocação para cada ativo
+        self.min_allocation = min_allocation
+        self.max_allocation = max_allocation
+        self.max_asset_weight = max_asset_weight
+
+        # Espaços de ação e observação
+        self.action_space = spaces.Box(low=self.min_allocation, high=self.max_allocation, shape=(self.num_assets,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=0, high=np.inf, shape=(self.num_assets,), dtype=np.float32)
+
+        self.reset()
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.current_step = 0
+        self.balance = self.initial_balance
+        self.weights = np.ones(self.num_assets) / self.num_assets
+        self.daily_returns = []
+        self.total_transaction_costs = 0
+        return self.data.iloc[self.current_step].values, {}
+
+    def step(self, action):
+        action = np.clip(action, self.min_allocation, self.max_allocation)
+
+        if self.current_step == 0:
+            self.weights = np.ones(self.num_assets) / self.num_assets
+        else:
+            if np.sum(action) == 0:
+                self.weights = np.ones(self.num_assets) / self.num_assets
+            else:
+                self.weights = action / np.sum(action)
+
+            self.weights = np.clip(self.weights, 0, self.max_asset_weight)
+            self.weights /= self.weights.sum()
+
+        current_prices = self.data.iloc[self.current_step].values
+        next_prices = self.data.iloc[self.current_step + 1].values
+        returns = (next_prices - current_prices) / current_prices
+        portfolio_return = np.dot(self.weights, returns)
+
+        transaction_volume = np.abs(self.weights - action).sum()
+        transaction_cost = self.transaction_cost * transaction_volume * self.balance
+        self.total_transaction_costs += transaction_cost
+
+        self.balance *= (1 + portfolio_return)
+        self.balance -= transaction_cost
+        self.daily_returns.append(portfolio_return)
+
+        mean_return = np.mean(self.daily_returns) if len(self.daily_returns) > 1 else portfolio_return
+        volatility = np.std(self.daily_returns) if len(self.daily_returns) > 1 else 0
+
+        reward = mean_return - self.volatility_penalty * volatility if volatility != 0 else mean_return
+        self.current_step += 1
+
+        done = self.current_step >= len(self.data) - 1
+        terminated = done
+        truncated = False
+        next_state = self.data.iloc[self.current_step].values
+
+        return next_state, reward, terminated, truncated, {}
+
+# =====================================================================
+# 3. Treinar o modelo com dados de 2021 até 2024
+# =====================================================================
+env = CryptoPortfolioEnv(data, initial_balance=1000000, volatility_penalty=0.25, transaction_cost=0.0005, min_allocation=-0.4, max_allocation=0.4, max_asset_weight=0.25)
+
+# A semente é garantida na inicialização do PPO
+model = PPO(
+    "MlpPolicy",
+    env,
+    verbose=0, # 0 para não poluir a tela com os logs de treino
+    learning_rate=0.00005,
+    n_steps=4096,
+    seed=seed
+)
+
+print("Treinando o modelo... (Isso pode levar alguns instantes)")
+model.learn(total_timesteps=100000)
+print("Treinamento concluído com sucesso!")
+
+# =====================================================================
+# 4. Período de Teste: BEAR MARKET (Set 2022 a Nov 2022)
+# =====================================================================
+test_start_date = "2022-01-01"
+test_end_date = "2022-06-01"
+test_data = yf.download(cryptos, start=test_start_date, end=test_end_date)['Close']
+
+test_env = CryptoPortfolioEnv(test_data, initial_balance=1000000, transaction_cost=0.0005, min_allocation=-0.4, max_allocation=0.4, max_asset_weight=0.25)
+
+# Travando o ambiente de teste
+obs, _ = test_env.reset(seed=seed)
+test_balances = [test_env.balance]
+
+for i in range(len(test_data) - 1):
+    # CRÍTICO: deterministic=True força o modelo a usar a estratégia aprendida
+    action, _states = model.predict(obs, deterministic=True)
+    obs, reward, done, _, _ = test_env.step(action)
+    test_balances.append(test_env.balance)
+    if done:
+        break
+
+# =====================================================================
+# 5. Cálculo das Métricas de Desempenho
+# =====================================================================
+daily_returns = np.diff(test_balances) / test_balances[:-1]
+daily_returns = daily_returns[np.isfinite(daily_returns)]
+
+total_return = test_balances[-1] - test_balances[0]
+mean_daily_return = np.mean(daily_returns)
+volatility_daily = np.std(daily_returns)
+variance_daily = np.var(daily_returns)
+sharpe_ratio = mean_daily_return / volatility_daily if volatility_daily != 0 else np.nan
+accumulated_return_percent = (test_balances[-1] / test_balances[0] - 1) * 100
+accumulated_return_financial = test_balances[-1] - test_balances[0]
+total_transaction_costs = test_env.total_transaction_costs
+drawdown_daily = np.max(np.maximum.accumulate(test_balances) - test_balances) / test_balances[0]
+
+print("\n" + "="*50)
+print(f"MÉTRICAS DO PERÍODO: {test_start_date} a {test_end_date}")
+print("="*50)
+print(f"Retorno Total ($): {accumulated_return_financial:.2f}")
+print(f"Retorno Percentual Acumulado: {accumulated_return_percent:.2f}%")
+print(f"Retorno Médio Diário: {mean_daily_return * 100:.4f}%")
+print(f"Volatilidade Diária: {volatility_daily * 100:.4f}%")
+print(f"Variância Diária: {variance_daily:.6f}")
+print(f"Índice de Sharpe: {sharpe_ratio:.4f}")
+print(f"Maior Drawdown Diário: {drawdown_daily * 100:.2f}%")
+print(f"Custo Total de Transação ($): {total_transaction_costs:.2f}")
+
+# =====================================================================
+# 6. Testes Estatísticos Não Paramétricos (Kruskal-Wallis e Mann-Whitney)
+# =====================================================================
+print("\n" + "="*50)
+print("TESTES ESTATÍSTICOS NÃO PARAMÉTRICOS")
+print("="*50)
+
+# Benchmark 1: Somente BTC
+btc_prices = test_data['BTC-USD'].values
+btc_daily_returns = np.diff(btc_prices) / btc_prices[:-1]
+
+# Benchmark 2: Alocação Estática (20%)
+all_assets_returns = test_data.pct_change().dropna().values
+static_daily_returns = np.mean(all_assets_returns, axis=1)
+
+# Alinhar tamanhos dos arrays
+min_len = min(len(daily_returns), len(static_daily_returns), len(btc_daily_returns))
+rl_daily_returns_adj = daily_returns[-min_len:]
+static_daily_returns_adj = static_daily_returns[-min_len:]
+btc_daily_returns_adj = btc_daily_returns[-min_len:]
+
+# Teste Global de Kruskal-Wallis
+stat_kw, p_kw = stats.kruskal(rl_daily_returns_adj, static_daily_returns_adj, btc_daily_returns_adj)
+print(f"Kruskal-Wallis p-valor: {p_kw:.4f}")
+
+if p_kw < 0.05:
+    print("=> RESULTADO: Rejeitamos a H0 geral. Existe diferença estatística significante entre as estratégias no período.\n")
+    print("--- Testes Pareados (Mann-Whitney U) ---")
+
+    # RL vs Estática
+    stat_mw1, p_mw1 = stats.mannwhitneyu(rl_daily_returns_adj, static_daily_returns_adj, alternative='two-sided')
+    print(f"RL vs Estática p-valor: {p_mw1:.4f}")
+    if p_mw1 < 0.05:
+         print("   -> Há diferença estatisticamente significante entre o RL e a carteira estática.")
+    else:
+         print("   -> Empate técnico com a Estática.")
+
+    # RL vs BTC
+    stat_mw2, p_mw2 = stats.mannwhitneyu(rl_daily_returns_adj, btc_daily_returns_adj, alternative='two-sided')
+    print(f"RL vs BTC p-valor: {p_mw2:.4f}")
+    if p_mw2 < 0.05:
+         print("   -> Há diferença estatisticamente significante entre o RL e manter apenas BTC.")
+    else:
+         print("   -> Empate técnico com o BTC.")
+else:
+    print("=> RESULTADO: Aceitamos a H0. Estatisticamente, os desempenhos das três estratégias foram iguais (o acaso explica as variações financeiras).")
+
+# =====================================================================
+# 7. Plotagem do Gráfico
+# =====================================================================
+test_dates = test_data.index[1:len(test_balances)]
+
+plt.figure(figsize=(10, 5))
+plt.plot(test_dates, np.array(test_balances[1:]) / 1e6, color='blue', label='Saldo do Modelo RL', linewidth=2)
+plt.title(f'Modelo de Reinforcement Learning durante o Bear Market')
+plt.xlabel('Data')
+plt.ylabel('Saldo (Milhões de $)')
+plt.xticks(rotation=45)
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.legend()
+plt.tight_layout()
+plt.show()
